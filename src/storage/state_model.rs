@@ -47,6 +47,10 @@ pub struct CaModel {
     /// the id: no two records have the same one.
     #[serde(default)]
     pub certificates: Vec<IssuedCertModel>,
+    /// A mark for the UI: the CA is there, but not in use. It changes nothing else — the CA issues,
+    /// revokes and is served as any other.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
 }
 
 impl CaModel {
@@ -56,6 +60,7 @@ impl CaModel {
             private_key_pem,
             next_serial: 1,
             certificates: Vec::new(),
+            archived: false,
         }
     }
 
@@ -154,5 +159,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state.cas["a"].next_serial, 2);
+        assert!(!state.cas["a"].archived);
+    }
+
+    #[test]
+    fn the_archived_mark_is_written_only_when_it_is_set() {
+        let mut ca = CaModel::new("c".to_string(), "k".to_string());
+        assert!(!serde_json::to_string(&ca).unwrap().contains("archived"));
+        ca.archived = true;
+        let json = serde_json::to_string(&ca).unwrap();
+        assert!(json.contains(r#""archived":true"#), "{json}");
+        assert!(serde_json::from_str::<CaModel>(&json).unwrap().archived);
     }
 }

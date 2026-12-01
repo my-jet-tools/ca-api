@@ -55,12 +55,12 @@ Both are 32 random bytes in base64 (44 characters): `openssl rand -base64 32`.
 | `POST /api/set-network-key` | encryption key | encryption key |
 | `POST /api/change-key` | encryption key (the current one); the new key is in the body | encryption key: the old one, the one the call came with |
 | `POST /api/rollback` | encryption key (the current one); the archive's key is in the body | encryption key: the one the call came with |
-| `POST /api/ca/v1/check`, `generate`, `import`, `downloadPk` | network key | network key |
+| `POST /api/ca/v1/check`, `generate`, `import`, `downloadPk`, `set-archived` | network key | network key |
 | `POST /api/certificates/v1/generate`, `revoke`, `downloadCert` | network key | network key |
 | `POST /api/journal` | network key | network key |
 | `POST /api/export` | network key; the zip's password in the body | network key: the zip |
 | `POST /api/import` | network key: multipart, the zip and its password | network key |
-| `GET /api/ca/v1/list`, `GET /api/certificates/v1/list` | a `GET`: no body | network key |
+| `GET /api/ca/v1/list`, `GET /api/ca/v1/details`, `GET /api/certificates/v1/list` | a `GET`: no body | network key |
 | `GET /api/ca/v1/downloadCert`, `GET /api/revoked/v1/list` (my-reverse-proxy) | a `GET`: no body | network key |
 
 A `GET` carries nothing to encrypt and proves nothing about the caller: its answer is useless without the network key.
@@ -196,6 +196,8 @@ A serial is the certificate's id. my-reverse-proxy refuses a client certificate 
 | Call | Body | Answer, once decrypted |
 |---|---|---|
 | `GET /api/ca/v1/list` | — | `["xfin-ca", …]` |
+| `GET /api/ca/v1/details` | — | `[{"name":"xfin-ca","archived":false}, …]`: for the UI |
+| `POST /api/ca/v1/set-archived` | `caName`, `archived` (`true` / `false`) | `{"archived","changed"}`. A mark for the UI: the CA is there, but not in use. **It changes nothing else**: the CA goes on issuing, revoking and being served to my-reverse-proxy, and stays in `list`. Journaled |
 | `POST /api/ca/v1/check` | `caName` | `Ok`; 404 when there is no such CA |
 | `POST /api/ca/v1/generate` | `caName`, `organization`, `countryCode`, `city` | empty (RSA-4096, 10 years) |
 | `POST /api/ca/v1/import` | multipart: `caName`, `cert` (PEM file), `privateKey` (PEM file) | empty |
@@ -296,6 +298,7 @@ An envelope is base64 of `nonce (12) ‖ ciphertext ‖ tag (16)`, AES-256-GCM w
 | `cert_revoked` | `ca`, `cn`, `serial` |
 | `pfx_downloaded` | `ca`, `cn`, `serial` |
 | `ca_key_downloaded` | `ca` |
+| `ca_archived`, `ca_unarchived` | `ca`: the archived mark set or taken off |
 | `network_key_set` | `by` (`new` / `replaced`), never the key |
 | `key_changed` | `archive`: where the folder as it was went, under the old key. Never a key |
 | `rolled_back` | `restored`: the archive put back; `archive`: where what was in place went |

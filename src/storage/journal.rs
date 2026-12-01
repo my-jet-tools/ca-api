@@ -55,6 +55,10 @@ pub enum JournalEvent {
     /// 0.3 only, which deleted archives over the API: the archive `archive` was deleted. Read,
     /// never written any more.
     ArchiveDeleted,
+    /// `ca` was marked archived: there, but not in use. A mark for the UI only.
+    CaArchived,
+    /// The archived mark of `ca` was taken off.
+    CaUnarchived,
     /// Everything was exported into a zip under a password: `cas`, `certificates`. The password is
     /// never journaled.
     Exported,

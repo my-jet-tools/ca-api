@@ -105,6 +105,7 @@ fn read_ca(dir: &Path) -> Result<CaModel, String> {
         private_key_pem,
         next_serial,
         certificates,
+        archived: false,
     })
 }
 

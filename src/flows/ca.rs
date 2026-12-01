@@ -10,6 +10,59 @@ pub async fn list_cas(app: &AppContext) -> Result<Vec<String>, FlowError> {
     Ok(opened.state().cas.keys().cloned().collect())
 }
 
+/// A CA as the UI shows it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CaDetails {
+    pub name: String,
+    /// There, but not in use: a mark for the UI, which changes nothing else.
+    pub archived: bool,
+}
+
+/// Every CA with its marks, by name.
+pub async fn list_ca_details(app: &AppContext) -> Result<Vec<CaDetails>, FlowError> {
+    let opened = app.storage.lock().await?;
+    Ok(opened
+        .state()
+        .cas
+        .iter()
+        .map(|(name, ca)| CaDetails {
+            name: name.clone(),
+            archived: ca.archived,
+        })
+        .collect())
+}
+
+/// Mark the CA archived — there, but not in use — or take the mark off. The mark is for the UI
+/// only: the CA goes on issuing, revoking and being served. Returns whether it changed.
+pub async fn set_ca_archived(
+    app: &AppContext,
+    ca_name: &str,
+    archived: bool,
+) -> Result<bool, FlowError> {
+    let mut opened = app.storage.lock().await?;
+    let mut state = opened.state().clone();
+    let ca = state.cas.get_mut(ca_name).ok_or(FlowError::CaNotFound)?;
+    if ca.archived == archived {
+        return Ok(false);
+    }
+    ca.archived = archived;
+    opened
+        .commit(state)
+        .map_err(FlowError::SomethingWentWrong)?;
+    let event = if archived {
+        JournalEvent::CaArchived
+    } else {
+        JournalEvent::CaUnarchived
+    };
+    opened.journal(JournalRecord::of_ca(event, ca_name));
+    crate::log::info(if archived {
+        "A CA is marked archived"
+    } else {
+        "The archived mark of a CA is taken off"
+    });
+    Ok(true)
+}
+
 pub async fn check_ca(app: &AppContext, ca_name: &str) -> Result<(), FlowError> {
     let opened = app.storage.lock().await?;
     if opened.state().cas.contains_key(ca_name) {

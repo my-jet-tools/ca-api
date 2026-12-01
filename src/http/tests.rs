@@ -909,6 +909,113 @@ async fn everything_is_exported_and_imported_into_another_instance() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ca_marked_archived_shows_so_and_works_as_before() {
+    let server = start().await;
+    write_legacy_ca(&server.legacy.0, "xfin-ca");
+    let t = server.tcp.as_str();
+    let key_pair = || {
+        let text = encode_key(&generate_key().unwrap());
+        let key = HttpBodyEncryptionKey::from_base64(&text).unwrap();
+        (text, key)
+    };
+    let (encryption_text, encryption) = key_pair();
+    let (network_text, network) = key_pair();
+    let init = json!({ "key": encryption_text });
+    assert_eq!(
+        post_plain(&server.socket, "/api/initialize", init)
+            .await
+            .status,
+        200
+    );
+    let set = json!({ "networkKey": network_text });
+    assert_eq!(
+        post_encrypted(t, "/api/set-network-key", &encryption, set)
+            .await
+            .status,
+        200
+    );
+
+    let details = || async { get(t, "/api/ca/v1/details", "").await.json(&network) };
+    assert_eq!(
+        details().await,
+        json!([{ "name": "xfin-ca", "archived": false }])
+    );
+
+    let path = "/api/ca/v1/set-archived";
+    let mark = |archived: bool| json!({ "caName": "xfin-ca", "archived": archived });
+    assert_eq!(post_plain(t, path, mark(true)).await.status, 415);
+    assert_eq!(
+        post_encrypted(t, path, &encryption, mark(true))
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        post_encrypted(
+            t,
+            path,
+            &network,
+            json!({ "caName": "nope", "archived": true })
+        )
+        .await
+        .status,
+        404
+    );
+    let set = post_encrypted(t, path, &network, mark(true))
+        .await
+        .json(&network);
+    assert_eq!(set, json!({ "archived": true, "changed": true }));
+    let again = post_encrypted(t, path, &network, mark(true))
+        .await
+        .json(&network);
+    assert_eq!(again["changed"], json!(false));
+    assert_eq!(
+        details().await,
+        json!([{ "name": "xfin-ca", "archived": true }])
+    );
+
+    // A mark and nothing else: the CA is listed, issues and is served as before.
+    assert_eq!(
+        get(t, "/api/ca/v1/list", "").await.json(&network),
+        json!(["xfin-ca"])
+    );
+    let issue = json!({ "caName": "xfin-ca", "email": "carol@example.com" });
+    let issued = post_encrypted(t, "/api/certificates/v1/generate", &network, issue).await;
+    assert_eq!(issued.json(&network)["id"], json!(6));
+    let ca = get(t, "/api/ca/v1/downloadCert", "xfin-ca").await;
+    assert!(String::from_utf8(ca.open(&network))
+        .unwrap()
+        .contains("BEGIN CERTIFICATE"));
+
+    // It goes along with an export.
+    let password = "a long export password";
+    let exported =
+        post_encrypted(t, "/api/export", &network, json!({ "password": password })).await;
+    let (_, content) = crate::storage::export::unpack(&exported.open(&network), password).unwrap();
+    assert!(content.cas["xfin-ca"].archived);
+
+    let off = post_encrypted(t, path, &network, mark(false))
+        .await
+        .json(&network);
+    assert_eq!(off, json!({ "archived": false, "changed": true }));
+    assert_eq!(
+        details().await,
+        json!([{ "name": "xfin-ca", "archived": false }])
+    );
+    let journal = post_encrypted(t, "/api/journal", &network, json!({ "caName": "xfin-ca" }))
+        .await
+        .json(&network);
+    let events: Vec<&str> = journal["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(events[0], "ca_unarchived");
+    assert!(events.contains(&"ca_archived"), "{events:?}");
+}
+
 /// The CNs of every certificate of xfin-ca, as the list tells.
 async fn emails(base: &str, key: &HttpBodyEncryptionKey) -> Vec<String> {
     get(base, "/api/certificates/v1/list", "xfin-ca")

@@ -55,6 +55,14 @@ pub fn build_controllers(app: &Arc<AppContext>) -> ControllersMiddleware {
         crate::http::controllers::ca::GetListOfCaAction::new(app.clone()),
     ));
 
+    result.register_get_action(Arc::new(
+        crate::http::controllers::ca::GetCaDetailsAction::new(app.clone()),
+    ));
+
+    result.register_post_action(Arc::new(
+        crate::http::controllers::ca::SetCaArchivedAction::new(app.clone()),
+    ));
+
     // Security
     result.register_post_action(Arc::new(
         crate::http::controllers::security::SetNetworkKeyAction::new(app.clone()),

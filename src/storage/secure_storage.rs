@@ -82,6 +82,16 @@ pub struct RolledBack {
     pub pending: Option<String>,
 }
 
+/// What [`Opened::import`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Imported {
+    /// Where what was in place went, under the key in force.
+    pub archive: String,
+    /// Why the journal of the export is not in place yet, if it is not: the next start puts it
+    /// there.
+    pub pending: Option<String>,
+}
+
 /// Why [`Opened::roll_back`] did nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RollBackError {
@@ -147,6 +157,25 @@ impl Opened {
         let rekeyed = self.folder.rekey(new_key, &self.state)?;
         self.key = *new_key;
         Ok(KeyChange::Changed { archive, rekeyed })
+    }
+
+    /// Every record of the journal, oldest first, and how many lines could not be read.
+    pub fn journal_records(&self) -> Result<(Vec<JournalRecord>, usize), String> {
+        self.folder.journal_records()
+    }
+
+    /// Put an export in the place of what the folder holds — `state` and the journal `records` —
+    /// under the encryption key in force. What is in place is archived first, under that key, so
+    /// it is rolled back with it. An error means nothing changed.
+    pub fn import(
+        &mut self,
+        state: StateModel,
+        records: &[JournalRecord],
+    ) -> Result<Imported, String> {
+        let archive = self.folder.archive()?;
+        let pending = self.folder.import(&state, records)?;
+        self.state = state;
+        Ok(Imported { archive, pending })
     }
 
     /// Put the archive `archive` back — with none named, the newest archive `key` opens — and
@@ -235,14 +264,15 @@ impl SecureStorage {
                 ));
             };
             let key = envelope::decode_key(key_text).map_err(InitializeError::BadKey)?;
-            let (data_folder, state) = DataFolder::unlock(folder, &key).map_err(|e| match e {
-                UnlockError::WrongKey => InitializeError::WrongKey,
-                UnlockError::Failed(e) => InitializeError::Failed(e),
-            })?;
-            // A change of the key the process did not live to finish: finished, or dropped.
-            if let Err(e) = data_folder.finish_rekey() {
+            let (mut data_folder, state) =
+                DataFolder::unlock(folder, &key).map_err(|e| match e {
+                    UnlockError::WrongKey => InitializeError::WrongKey,
+                    UnlockError::Failed(e) => InitializeError::Failed(e),
+                })?;
+            // A change the process did not live to finish: finished, or dropped.
+            if let Err(e) = data_folder.finish_staged_journal() {
                 crate::log::warn(format!(
-                    "The journal written again with the new encryption key is not in place yet: {e}"
+                    "The journal of the last change is not in place yet; new records go into it: {e}"
                 ));
             }
             data_folder.append_or_warn(JournalRecord::new(JournalEvent::Unlocked, unix_now()));

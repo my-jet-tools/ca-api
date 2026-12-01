@@ -1,6 +1,7 @@
 //! What the API does, over the encrypted state ([`crate::storage`]). Every change is read, made
 //! and written under the lock of the state, and journaled; the log tells only what happened.
 
+mod backup;
 mod ca;
 mod certs;
 mod encryption_key;
@@ -9,6 +10,7 @@ mod journal;
 mod network_key;
 mod proxy;
 
+pub use backup::*;
 pub use ca::*;
 pub use certs::*;
 pub use encryption_key::*;

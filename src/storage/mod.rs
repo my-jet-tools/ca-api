@@ -2,6 +2,7 @@
 //! disk.
 
 pub(crate) mod data_folder;
+pub mod export;
 pub mod journal;
 pub(crate) mod legacy;
 mod secure_storage;

@@ -58,6 +58,8 @@ Both are 32 random bytes in base64 (44 characters): `openssl rand -base64 32`.
 | `POST /api/ca/v1/check`, `generate`, `import`, `downloadPk` | network key | network key |
 | `POST /api/certificates/v1/generate`, `revoke`, `downloadCert` | network key | network key |
 | `POST /api/journal` | network key | network key |
+| `POST /api/export` | network key; the zip's password in the body | network key: the zip |
+| `POST /api/import` | network key: multipart, the zip and its password | network key |
 | `GET /api/ca/v1/list`, `GET /api/certificates/v1/list` | a `GET`: no body | network key |
 | `GET /api/ca/v1/downloadCert`, `GET /api/revoked/v1/list` (my-reverse-proxy) | a `GET`: no body | network key |
 
@@ -131,6 +133,28 @@ curl --unix-socket $S -XPOST http://localhost/api/initialize -d '{"key":"<encryp
 The import happens once: when the state is created. Later starts never read `config_path` again.
 
 
+## Export and import
+
+`POST /api/export` `{"password"}` gives everything but the keys in one zip — every CA with its private key, every certificate with its key, the serial counters, the journal. `POST /api/import` puts such a zip in place, on this instance or on another one. Both come under the network key.
+
+```
+export.zip              every entry AES-256 under the password
+├── manifest.json       {"format":"ca-api-export","version":1,"exported_at","cas","certificates","journal_records"}
+├── state.json          {"cas":{…}}: as state.enc holds them, but the network key
+└── journal.jsonl       every journal record, oldest first, one JSON per line
+```
+
+- **The password is what protects it.** Every entry is AES-256 (WinZip AE-2): 7-Zip, Keka and bsdtar (`bsdtar --passphrase … -xf export.zip`) open it, the built-in zip tools of macOS and Windows do not. The format derives the key from the password with PBKDF2-HMAC-SHA1 and 1000 rounds — cheap to guess against — so a password is at least 16 characters: `openssl rand -base64 24`. The names of the entries are not encrypted, and tell nothing.
+- **No key is in it**: neither the encryption key nor the network key.
+- The answer to `export` is the zip, `application/zip`, encrypted with the network key like every answer. Journaled: `exported`.
+- **Import**: multipart, `file` (the zip) and `password`. The CAs, the certificates and the journal of the export take the place of what the instance holds:
+  - What was in place is archived first, under the encryption key in force: `{"imported":true,"archive":"20261201133000","cas":1,"certificates":3,"journal_records":120}`. A [rollback](#rolling-back) with that key and that archive brings it back.
+  - The network key of the instance stays as it is.
+  - Every CA is checked before anything changes: its key is the key of its certificate, no serial is there twice, and the counter goes past every serial issued.
+  - `403`: not an export, the password does not open it (or the zip was changed), or a CA in it does not pass.
+- **Moving the CAs to a new instance**: initialize it with an encryption key of its own, set its network key, then import.
+
+
 ## The API
 
 All routes of 0.2 are where they were. The calls that change something or hand out a secret moved from `GET`/`DELETE` with a query string to `POST` with an encrypted body (marked ✱). A query string is never encrypted, and a request without a body proves nothing. Which key each call takes: [the table](#which-key-a-call-takes).
@@ -181,6 +205,8 @@ A serial is the certificate's id. my-reverse-proxy refuses a client certificate 
 | ✱ `POST /api/certificates/v1/revoke` | `caName`, `id` — or `email` alone | `{"revoked":[ids]}`; from then on they are in the revoked list. `id`: that certificate (`409` when it is revoked already). `email` alone: every certificate of it that is not revoked |
 | ✱ `POST /api/certificates/v1/downloadCert` | `caName`, `id` — or `email` alone, `password` | PKCS#12 (`application/x-pkcs12`): the certificate, its key, the CA. `email` alone: the newest certificate of it that is not revoked. No file name in a header: headers are not encrypted. Journaled |
 | `POST /api/journal` | `from`?, `to`? (unix seconds, from included, to not), `caName`?, `cn`?, `limit`? (100, at most 1000) | `{"records":[…],"unreadable":0}`, newest first |
+| `POST /api/export` | `password` (at least 16 characters) | the zip (`application/zip`). See [Export and import](#export-and-import). Journaled |
+| `POST /api/import` | multipart: `file` (the zip), `password` | `{"imported":true,"archive","cas","certificates","journal_records"}`. See [Export and import](#export-and-import) |
 
 - A plain body: `415`. A body under the other key of the two: `403` (`this call takes the network key`, or `the encryption key`). Before a network key is set, a call it opens: `409`.
 - my-http-server's own refusals: `400` when no key of the service opens the body (another key, damaged, cut short); `403` for a replay, when the sender's clock is more than 10 seconds off the server's, or the body's salt was already accepted. Keep the clocks in sync (NTP).
@@ -254,7 +280,7 @@ Order: put the network key into my-reverse-proxy, then `set-network-key` it here
 | `state.enc` | Every CA with its key, every certificate it issued with its key (kept by id, revoked ones included), the serial counter, the network key: JSON in one envelope with the AAD `state`. Written atomically. |
 | `journal/<yyyy-mm>.log` | The journal of a UTC month: one envelope per line, one record each, with the AAD `journal`. |
 | `archive/<YYYYMMDDhhmmss>/` | `state.enc` and `journal/` as they were before a change of the encryption key or a rollback, under the encryption key of then. Written whole or not at all. Never deleted by the service. |
-| `journal.new/` | Only while the encryption key changes or a rollback runs: the journal of what takes the place of the folder. A crash leaves it to the next `initialize`, which puts it in place or drops it. |
+| `journal.new/` | Only while the encryption key changes, a rollback or an import runs: the journal of what takes the place of the folder, with a random generation in `journal.new/generation`. `state.enc` names that generation once it is committed with it. A crash leaves it to the next `initialize`: put in place when the generations match, deleted when they do not. |
 
 An envelope is base64 of `nonce (12) ‖ ciphertext ‖ tag (16)`, AES-256-GCM with the encryption key. Every file is `0600`.
 
@@ -273,6 +299,8 @@ An envelope is base64 of `nonce (12) ‖ ciphertext ‖ tag (16)`, AES-256-GCM w
 | `network_key_set` | `by` (`new` / `replaced`), never the key |
 | `key_changed` | `archive`: where the folder as it was went, under the old key. Never a key |
 | `rolled_back` | `restored`: the archive put back; `archive`: where what was in place went |
+| `exported` | `cas`, `certificates`. Never the password |
+| `imported` | `archive`: where what was in place went; `cas`, `certificates` |
 | `archive_deleted` | 0.3 only: `archive` |
 
 Old months are files of their own: delete `journal/<yyyy-mm>.log` to drop one.

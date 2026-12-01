@@ -27,6 +27,12 @@ pub struct StateModel {
     /// The network key, base64: what the answers to my-reverse-proxy are encrypted with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_key: Option<String>,
+    /// The generation of the journal written next to the old one (`journal.new/generation`) and
+    /// committed with this state: by a change of the key, a rollback or an import. The next unlock
+    /// puts `journal.new` in place only when its generation is this one. Written by the data
+    /// folder itself ([`super::data_folder`]), never by what changes the state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_generation: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

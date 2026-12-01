@@ -16,15 +16,23 @@
 //!   key changed or a rollback replaced them ([`DataFolder::archive`]): still encrypted, with the
 //!   key of that time, which alone opens it. A rollback puts one back ([`DataFolder::install`]).
 //!
-//! A new key re-encrypts everything ([`DataFolder::rekey`]); a rollback puts an archive back. Both
-//! replace what is in the folder so that a crash at any moment loses nothing. The new journal is
-//! first written next to the old one, as `journal.new`. Then `state.enc` is replaced atomically,
-//! and that is the moment the key changes: the key that opens `state.enc` is the key. Last,
-//! `journal.new` takes the place of `journal`. What a crash leaves halfway is finished — or
-//! dropped — at the next unlock ([`DataFolder::finish_rekey`]), by whether `journal.new` opens
-//! with the key that opened the state.
+//! A new key re-encrypts everything ([`DataFolder::rekey`]), a rollback puts an archive back
+//! ([`DataFolder::install`]), an import puts an export in place ([`DataFolder::import`]). Each
+//! replaces what is in the folder so that a crash at any moment loses nothing:
+//!
+//! 1. The new journal is written next to the old one, as `journal.new`, with a random generation
+//!    in `journal.new/generation`.
+//! 2. `state.enc` is replaced atomically, carrying that generation: this is the moment of the
+//!    change — and of the key, for a change of the key, since the key that opens `state.enc` is
+//!    the key.
+//! 3. `journal.new` takes the place of `journal`. Until it has, it is the journal: new records go
+//!    into it.
+//!
+//! What a crash leaves halfway is finished — or dropped — at the next unlock
+//! ([`DataFolder::finish_staged_journal`]): `journal.new` is put in place when its generation is
+//! the one in `state.enc`, and deleted when it is not. The key plays no part in it, so it holds for
+//! a change under the same key — a rollback to an archive of the key in force, an import — too.
 
-use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -38,6 +46,8 @@ const JOURNAL_DIR: &str = "journal";
 const JOURNAL_STAGED_DIR: &str = "journal.new";
 /// The journal `journal.new` replaced, until it is deleted.
 const JOURNAL_REPLACED_DIR: &str = "journal.old";
+/// In `journal.new`: its generation, which `state.enc` names once it is committed with it.
+const GENERATION_FILE: &str = "generation";
 /// The copies of what the data folder held before the key changed or a rollback.
 const ARCHIVE_DIR: &str = "archive";
 const JOURNAL_EXT: &str = ".log";
@@ -72,8 +82,6 @@ pub enum ArchiveError {
 pub struct OpenedArchive {
     id: String,
     dir: PathBuf,
-    /// Its `state.enc`, as it is.
-    envelope: String,
     state: StateModel,
     cipher: Cipher,
 }
@@ -102,6 +110,11 @@ pub enum UnlockError {
 pub struct DataFolder {
     folder: PathBuf,
     cipher: Cipher,
+    /// The generation `state.enc` names — of the last journal staged with it.
+    generation: Option<String>,
+    /// `true` while the journal is `journal.new`: the state is committed with it, and it could not
+    /// take the place of `journal` yet. New records go into it.
+    journal_staged: bool,
 }
 
 impl DataFolder {
@@ -122,9 +135,14 @@ impl DataFolder {
             .cipher
             .open(&envelope, STATE_AAD)
             .map_err(|_| UnlockError::WrongKey)?;
-        let state = serde_json::from_slice(&opened).map_err(|e| {
+        let mut state: StateModel = serde_json::from_slice(&opened).map_err(|e| {
             UnlockError::Failed(format!("the state {} is invalid: {e}", path.display()))
         })?;
+        // The folder keeps the generation itself: what changes the state never sees it.
+        let data_folder = Self {
+            generation: state.journal_generation.take(),
+            ..data_folder
+        };
         Ok((data_folder, state))
     }
 
@@ -145,11 +163,18 @@ impl DataFolder {
         Self {
             folder: PathBuf::from(folder),
             cipher: Cipher::new(key),
+            generation: None,
+            journal_staged: false,
         }
     }
 
     pub fn save_state(&self, state: &StateModel) -> Result<(), String> {
-        save_state_with(&self.folder, &self.cipher, state)
+        save_state_with(
+            &self.folder,
+            &self.cipher,
+            state,
+            self.generation.as_deref(),
+        )
     }
 
     /// A snapshot of everything with `new_key` — `state` and every line of the journal — that
@@ -157,16 +182,12 @@ impl DataFolder {
     /// error means nothing changed: the folder keeps its key. A crash halfway loses nothing either
     /// (see the module). Archive first ([`Self::archive`]) to be able to roll back.
     pub fn rekey(&mut self, new_key: &Key, state: &StateModel) -> Result<Rekeyed, String> {
+        self.settle_journal()?;
         let new_cipher = Cipher::new(new_key);
-        let mut rekeyed =
+        let (mut rekeyed, generation) =
             self.stage_journal(|staged| self.write_rekeyed_journal(staged, &new_cipher))?;
-        if let Err(e) = save_state_with(&self.folder, &new_cipher, state) {
-            let _ = remove_dir_if_exists(&self.folder.join(JOURNAL_STAGED_DIR));
-            return Err(e);
-        }
-        // From here on the new key is the key: it is the one that opens `state.enc`.
-        self.cipher = new_cipher;
-        rekeyed.pending = self.put_staged_in_place().err();
+        // From the commit on the new key is the key: it is the one that opens `state.enc`.
+        rekeyed.pending = self.commit_staged(Some(new_cipher), state, generation)?;
         Ok(rekeyed)
     }
 
@@ -174,11 +195,6 @@ impl DataFolder {
     /// key — into `archive/<id>`, and return the id: the UTC time, `YYYYMMDDhhmmss` (and `-2`,
     /// `-3`… within one second). An archive is written whole or not at all.
     pub fn archive(&self) -> Result<String, String> {
-        if self.folder.join(JOURNAL_STAGED_DIR).is_dir() {
-            self.finish_rekey().map_err(|e| {
-                format!("the journal of the last change is not in place yet, so it cannot be archived: {e}")
-            })?;
-        }
         let root = self.folder.join(ARCHIVE_DIR);
         std::fs::create_dir_all(&root)
             .map_err(|e| format!("{} cannot be created: {e}", root.display()))?;
@@ -205,7 +221,7 @@ impl DataFolder {
         let state = std::fs::read(&state_path)
             .map_err(|e| format!("the state {} cannot be read: {e}", state_path.display()))?;
         write_atomic(&path_str(&dir.join(STATE_FILE)), &state)?;
-        copy_journal(&self.folder.join(JOURNAL_DIR), &journal)?;
+        copy_journal(&self.journal_dir(), &journal)?;
         sync_dir(&journal);
         sync_dir(dir);
         Ok(())
@@ -240,13 +256,14 @@ impl DataFolder {
         let opened = cipher
             .open(&envelope, STATE_AAD)
             .map_err(|_| ArchiveError::WrongKey)?;
-        let state = serde_json::from_slice(&opened).map_err(|e| {
+        let mut state: StateModel = serde_json::from_slice(&opened).map_err(|e| {
             ArchiveError::Failed(format!("the state {} is invalid: {e}", path.display()))
         })?;
+        // Put back, it is committed with a generation of its own.
+        state.journal_generation = None;
         Ok(OpenedArchive {
             id: id.to_string(),
             dir,
-            envelope,
             state,
             cipher,
         })
@@ -260,19 +277,50 @@ impl DataFolder {
         &mut self,
         archived: OpenedArchive,
     ) -> Result<(StateModel, Option<String>), String> {
+        self.settle_journal()?;
         let source = archived.dir.join(JOURNAL_DIR);
-        self.stage_journal(|staged| copy_journal(&source, staged))?;
-        if let Err(e) = write_atomic(
-            &path_str(&self.folder.join(STATE_FILE)),
-            archived.envelope.as_bytes(),
-        ) {
-            let _ = remove_dir_if_exists(&self.folder.join(JOURNAL_STAGED_DIR));
-            return Err(e);
-        }
-        // From here on the archive's key is the key: it is the one that opens `state.enc`.
-        self.cipher = archived.cipher;
-        let pending = self.put_staged_in_place().err();
+        let ((), generation) = self.stage_journal(|staged| copy_journal(&source, staged))?;
+        // From the commit on the archive's key is the key: it is the one that opens `state.enc`.
+        let pending = self.commit_staged(Some(archived.cipher), &archived.state, generation)?;
         Ok((archived.state, pending))
+    }
+
+    /// Put `state` and the journal `records` — an export — in the place of what the folder holds,
+    /// under the key it has. Returns why the journal is not in place yet, if it is not (the next
+    /// unlock puts it there). An error means nothing changed. Archive first to keep what is
+    /// replaced.
+    pub fn import(
+        &mut self,
+        state: &StateModel,
+        records: &[JournalRecord],
+    ) -> Result<Option<String>, String> {
+        self.settle_journal()?;
+        let ((), generation) =
+            self.stage_journal(|staged| write_journal_records(staged, &self.cipher, records))?;
+        self.commit_staged(None, state, generation)
+    }
+
+    /// Every record of the journal, oldest first, and how many lines did not open with the key or
+    /// were not a record.
+    pub fn journal_records(&self) -> Result<(Vec<JournalRecord>, usize), String> {
+        let dir = self.journal_dir();
+        let mut records = Vec::new();
+        let mut unreadable = 0;
+        for month in months_in(&dir)?.into_iter().rev() {
+            let content = read_journal_file(&dir.join(format!("{month}{JOURNAL_EXT}")))?;
+            for line in content.lines().filter(|line| !line.trim().is_empty()) {
+                match self.open_record(line) {
+                    Some(record) => records.push(record),
+                    None => unreadable += 1,
+                }
+            }
+        }
+        Ok((records, unreadable))
+    }
+
+    fn open_record(&self, line: &str) -> Option<JournalRecord> {
+        let opened = self.cipher.open(line, JOURNAL_AAD).ok()?;
+        serde_json::from_slice(&opened).ok()
     }
 
     /// Put the archive `archive` back — with none named, the newest archive `key` opens — after
@@ -317,16 +365,24 @@ impl DataFolder {
         dir.is_dir().then_some(dir)
     }
 
-    /// `journal.new`, written by `write`. On an error it is deleted.
+    /// `journal.new`, written by `write`, with a new generation — returned. On an error it is
+    /// deleted.
     fn stage_journal<T>(
         &self,
         write: impl FnOnce(&Path) -> Result<T, String>,
-    ) -> Result<T, String> {
+    ) -> Result<(T, String), String> {
         let staged = self.folder.join(JOURNAL_STAGED_DIR);
         remove_dir_if_exists(&staged)?;
-        let result = std::fs::create_dir_all(&staged)
-            .map_err(|e| format!("{} cannot be created: {e}", staged.display()))
-            .and_then(|()| write(&staged));
+        let result = new_generation().and_then(|generation| {
+            std::fs::create_dir_all(&staged)
+                .map_err(|e| format!("{} cannot be created: {e}", staged.display()))?;
+            let done = write(&staged)?;
+            write_atomic(
+                &path_str(&staged.join(GENERATION_FILE)),
+                generation.as_bytes(),
+            )?;
+            Ok((done, generation))
+        });
         match result {
             Ok(done) => {
                 sync_dir(&staged);
@@ -339,10 +395,47 @@ impl DataFolder {
         }
     }
 
+    /// Commit `state` with the journal staged under `generation`, encrypted with `cipher` — the
+    /// key of the folder from then on — or, with none, the key it has; then put the journal in
+    /// place. An error is before the commit: nothing changed, and `journal.new` is deleted. After
+    /// the commit, returns why the journal is not in place yet, if it is not.
+    fn commit_staged(
+        &mut self,
+        cipher: Option<Cipher>,
+        state: &StateModel,
+        generation: String,
+    ) -> Result<Option<String>, String> {
+        let written = save_state_with(
+            &self.folder,
+            cipher.as_ref().unwrap_or(&self.cipher),
+            state,
+            Some(&generation),
+        );
+        if let Err(e) = written {
+            let _ = remove_dir_if_exists(&self.folder.join(JOURNAL_STAGED_DIR));
+            return Err(e);
+        }
+        if let Some(cipher) = cipher {
+            self.cipher = cipher;
+        }
+        self.generation = Some(generation);
+        self.journal_staged = true;
+        Ok(self.put_staged_in_place().err())
+    }
+
+    /// Before a change that stages a journal: the journal of the last one in place.
+    fn settle_journal(&mut self) -> Result<(), String> {
+        if !self.journal_staged {
+            return Ok(());
+        }
+        self.put_staged_in_place()
+            .map_err(|e| format!("the journal of the last change is not in place yet: {e}"))
+    }
+
     /// The journal written again into `staged` with `new`: every line that opens with the key,
     /// sealed again with `new`; a line that does not open is carried over as it is.
     fn write_rekeyed_journal(&self, staged: &Path, new: &Cipher) -> Result<Rekeyed, String> {
-        let journal = self.folder.join(JOURNAL_DIR);
+        let journal = self.journal_dir();
         let mut rekeyed = Rekeyed::default();
         for month in months_in(&journal)? {
             let file = format!("{month}{JOURNAL_EXT}");
@@ -370,61 +463,39 @@ impl DataFolder {
         Ok(rekeyed)
     }
 
-    /// What a change of the key left halfway, at an unlock: `journal.new` is put in the place of
-    /// the journal when it opens with the key — then the state was committed with that key, and
-    /// `journal.new` is the journal. When it does not open with the key, it is what is left of a
-    /// change that never happened, and it is deleted. Doing it again changes nothing. Runs at
-    /// every unlock, before the sweep.
-    pub fn finish_rekey(&self) -> Result<(), String> {
+    /// What a change left halfway, at an unlock: `journal.new` is put in the place of the journal
+    /// when its generation is the one `state.enc` names — then it was committed with the state, and
+    /// it is the journal. When it is not, it is what is left of a change that never
+    /// happened, and it is deleted. Doing it again changes nothing. Runs at every unlock, before
+    /// the sweep.
+    pub fn finish_staged_journal(&mut self) -> Result<(), String> {
         let staged = self.folder.join(JOURNAL_STAGED_DIR);
         if !staged.is_dir() {
             return Ok(());
         }
-        if !self.any_line_opens(&staged)? {
+        let committed = match std::fs::read_to_string(staged.join(GENERATION_FILE)) {
+            Ok(generation) => self.generation.as_deref() == Some(generation.trim()),
+            // A journal.new of 0.3, which had no generation: it went with the state when it opens
+            // with the key of the state — that was a change of the key.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.any_line_opens(&staged)?,
+            Err(e) => {
+                return Err(format!(
+                    "{} cannot be read: {e}",
+                    staged.join(GENERATION_FILE).display()
+                ))
+            }
+        };
+        if !committed {
             return remove_dir_if_exists(&staged);
         }
+        self.journal_staged = true;
         self.put_staged_in_place()
     }
 
-    /// Put `journal.new` in the place of the journal, once the state is committed with the key.
-    /// The lines of the journal that open with the key — written after that commit — are carried
-    /// into it first; a line it has already is not carried twice.
-    fn put_staged_in_place(&self) -> Result<(), String> {
+    /// Put `journal.new` in the place of the journal, once the state is committed with it.
+    fn put_staged_in_place(&mut self) -> Result<(), String> {
         let staged = self.folder.join(JOURNAL_STAGED_DIR);
         let journal = self.folder.join(JOURNAL_DIR);
-        for month in months_in(&journal)? {
-            let file = format!("{month}{JOURNAL_EXT}");
-            let content = read_journal_file(&journal.join(&file))?;
-            let written_after: Vec<&str> = content
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty() && self.cipher.open(line, JOURNAL_AAD).is_ok())
-                .collect();
-            if written_after.is_empty() {
-                continue;
-            }
-            let staged_file = staged.join(&file);
-            let has: HashSet<String> = match std::fs::read_to_string(&staged_file) {
-                Ok(content) => content
-                    .lines()
-                    .map(|line| line.trim().to_string())
-                    .collect(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
-                Err(e) => return Err(format!("{} cannot be read: {e}", staged_file.display())),
-            };
-            let mut carried = String::new();
-            for line in written_after
-                .into_iter()
-                .filter(|line| !has.contains(*line))
-            {
-                carried.push_str(line);
-                carried.push('\n');
-            }
-            if !carried.is_empty() {
-                append_private(&staged_file, carried.as_bytes())
-                    .map_err(|e| format!("{} cannot be written: {e}", staged_file.display()))?;
-            }
-        }
         let replaced = self.folder.join(JOURNAL_REPLACED_DIR);
         remove_dir_if_exists(&replaced)?;
         if journal.exists() {
@@ -433,8 +504,10 @@ impl DataFolder {
         }
         std::fs::rename(&staged, &journal)
             .map_err(|e| format!("{} cannot be moved: {e}", staged.display()))?;
+        self.journal_staged = false;
         sync_dir(&self.folder);
-        // What it replaced is in it already; when it cannot be deleted now, the sweep does.
+        // Neither is needed any more; what is not deleted now, the sweep deletes.
+        let _ = std::fs::remove_file(journal.join(GENERATION_FILE));
         let _ = remove_dir_if_exists(&replaced);
         Ok(())
     }
@@ -456,7 +529,7 @@ impl DataFolder {
 
     /// Delete everything in the folder that is not the encrypted data: anything but `state.enc`,
     /// `journal/<yyyy-mm>.log`, `journal.new` (a journal of a change, which
-    /// [`Self::finish_rekey`] could not put in place) and `archive/<id>/` — a leftover temporary
+    /// [`Self::finish_staged_journal`] could not put in place) and `archive/<id>/` — a leftover temporary
     /// file, a half-written archive, a plaintext copy, a key file. Symbolic links are deleted,
     /// never followed. Returns what was deleted, and what could not be.
     pub fn sweep(&self) -> Sweep {
@@ -481,7 +554,7 @@ impl DataFolder {
 
     /// Append `record` to the journal of its month.
     pub fn append(&self, record: &JournalRecord) -> Result<(), String> {
-        let dir = self.folder.join(JOURNAL_DIR);
+        let dir = self.journal_dir();
         std::fs::create_dir_all(&dir).map_err(|e| {
             format!("the journal folder {} cannot be created: {e}", dir.display())
         })?;
@@ -508,19 +581,10 @@ impl DataFolder {
             if from_month.as_ref().is_some_and(|from| month < *from) {
                 break;
             }
-            let path = self
-                .folder
-                .join(JOURNAL_DIR)
-                .join(format!("{month}{JOURNAL_EXT}"));
-            let content = std::fs::read_to_string(&path)
-                .map_err(|e| format!("the journal {} cannot be read: {e}", path.display()))?;
+            let path = self.journal_dir().join(format!("{month}{JOURNAL_EXT}"));
+            let content = read_journal_file(&path)?;
             for line in content.lines().rev().filter(|line| !line.trim().is_empty()) {
-                let record = self
-                    .cipher
-                    .open(line, JOURNAL_AAD)
-                    .ok()
-                    .and_then(|opened| serde_json::from_slice::<JournalRecord>(&opened).ok());
-                let Some(record) = record else {
+                let Some(record) = self.open_record(line) else {
                     page.unreadable += 1;
                     continue;
                 };
@@ -537,7 +601,17 @@ impl DataFolder {
 
     /// The months there are journal files of, newest first.
     fn journal_months(&self) -> Result<Vec<String>, String> {
-        months_in(&self.folder.join(JOURNAL_DIR))
+        months_in(&self.journal_dir())
+    }
+
+    /// Where the journal is: `journal`, or `journal.new` while it is staged.
+    fn journal_dir(&self) -> PathBuf {
+        let dir = if self.journal_staged {
+            JOURNAL_STAGED_DIR
+        } else {
+            JOURNAL_DIR
+        };
+        self.folder.join(dir)
     }
 }
 
@@ -570,11 +644,54 @@ fn read_journal_file(path: &Path) -> Result<String, String> {
         .map_err(|e| format!("the journal {} cannot be read: {e}", path.display()))
 }
 
-fn save_state_with(folder: &Path, cipher: &Cipher, state: &StateModel) -> Result<(), String> {
+/// `state` encrypted with `cipher` into `state.enc`, naming the journal `generation` — whatever
+/// generation `state` itself names.
+fn save_state_with(
+    folder: &Path,
+    cipher: &Cipher,
+    state: &StateModel,
+    generation: Option<&str>,
+) -> Result<(), String> {
+    let state = StateModel {
+        journal_generation: generation.map(str::to_string),
+        ..state.clone()
+    };
+    let state = &state;
     let json =
         serde_json::to_vec(state).map_err(|e| format!("the state cannot be written: {e}"))?;
     let envelope = cipher.seal(&json, STATE_AAD)?;
     write_atomic(&path_str(&folder.join(STATE_FILE)), envelope.as_bytes())
+}
+
+/// `records` into journal files in `dir`, each record sealed with `cipher` into the file of its
+/// month, in their order.
+fn write_journal_records(
+    dir: &Path,
+    cipher: &Cipher,
+    records: &[JournalRecord],
+) -> Result<(), String> {
+    let mut months: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for record in records {
+        let json = serde_json::to_vec(record)
+            .map_err(|e| format!("a journal record cannot be written: {e}"))?;
+        let lines = months.entry(year_month(record.at)).or_default();
+        lines.push_str(&cipher.seal(&json, JOURNAL_AAD)?);
+        lines.push('\n');
+    }
+    for (month, lines) in months {
+        write_atomic(
+            &path_str(&dir.join(format!("{month}{JOURNAL_EXT}"))),
+            lines.as_bytes(),
+        )?;
+    }
+    Ok(())
+}
+
+/// A new journal generation: 16 random bytes, hex.
+fn new_generation() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| format!("no randomness for a generation: {e}"))?;
+    Ok(data_encoding::HEXLOWER.encode(&bytes))
 }
 
 /// The journal files of `from` copied, as they are, into `to`.
@@ -717,7 +834,9 @@ fn append_private(path: &Path, content: &[u8]) -> std::io::Result<()> {
 pub mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{append_private, save_state_with, ArchiveError, DataFolder, UnlockError};
+    use std::path::Path;
+
+    use super::{save_state_with, write_journal_records, ArchiveError, DataFolder, UnlockError};
     use crate::crypto::envelope::{generate_key, Cipher};
     use crate::storage::journal::{JournalEvent, JournalQuery, JournalRecord};
     use crate::storage::state_model::{CaModel, StateModel};
@@ -1016,11 +1135,11 @@ pub mod tests {
         let new_cipher = Cipher::new(&new);
         data.stage_journal(|staged| data.write_rekeyed_journal(staged, &new_cipher))
             .unwrap();
-        assert!(std::path::Path::new(&format!("{}/journal.new", folder.0)).is_dir());
+        assert!(Path::new(&format!("{}/journal.new/generation", folder.0)).exists());
 
-        let (unlocked, _) = DataFolder::unlock(&folder.0, &old).unwrap();
-        unlocked.finish_rekey().unwrap();
-        assert!(!std::path::Path::new(&format!("{}/journal.new", folder.0)).exists());
+        let (mut unlocked, _) = DataFolder::unlock(&folder.0, &old).unwrap();
+        unlocked.finish_staged_journal().unwrap();
+        assert!(!Path::new(&format!("{}/journal.new", folder.0)).exists());
         assert_eq!(journal_ats(&unlocked), (vec![NOV, OCT], 0));
     }
 
@@ -1032,27 +1151,22 @@ pub mod tests {
         data.append(&record(OCT)).unwrap();
         data.append(&record(NOV)).unwrap();
         let new_cipher = Cipher::new(&new);
-        data.stage_journal(|staged| data.write_rekeyed_journal(staged, &new_cipher))
+        let (_, generation) = data
+            .stage_journal(|staged| data.write_rekeyed_journal(staged, &new_cipher))
             .unwrap();
-        save_state_with(&data.folder, &new_cipher, &state()).unwrap();
-        // The new key is the key now, but journal.new is not in place: a record written since
-        // went to the old journal folder — and one of them was carried already.
-        DataFolder::with_key(&folder.0, &new)
-            .append(&record(NOV_LATER))
-            .unwrap();
-        let november =
-            std::fs::read_to_string(format!("{}/journal/2025-11.log", folder.0)).unwrap();
-        let written_after = november.lines().last().unwrap();
-        append_private(
-            std::path::Path::new(&format!("{}/journal.new/2025-11.log", folder.0)),
-            format!("{written_after}\n").as_bytes(),
-        )
-        .unwrap();
+        save_state_with(&data.folder, &new_cipher, &state(), Some(&generation)).unwrap();
+        // Committed, but journal.new could not be put in place: the service went on writing into
+        // it, as the journal it is.
+        let mut running = DataFolder::with_key(&folder.0, &new);
+        running.journal_staged = true;
+        running.append(&record(NOV_LATER)).unwrap();
 
-        let (unlocked, _) = DataFolder::unlock(&folder.0, &new).unwrap();
-        unlocked.finish_rekey().unwrap();
+        let (mut unlocked, loaded) = DataFolder::unlock(&folder.0, &new).unwrap();
+        assert_eq!(unlocked.generation.as_deref(), Some(generation.as_str()));
+        assert_eq!(loaded.journal_generation, None);
+        unlocked.finish_staged_journal().unwrap();
         assert_eq!(journal_ats(&unlocked), (vec![NOV_LATER, NOV, OCT], 0));
-        unlocked.finish_rekey().unwrap();
+        unlocked.finish_staged_journal().unwrap();
         assert_eq!(journal_ats(&unlocked), (vec![NOV_LATER, NOV, OCT], 0));
         let mut left = walk(&folder.0);
         left.sort();
@@ -1060,6 +1174,77 @@ pub mod tests {
             left,
             ["journal/2025-10.log", "journal/2025-11.log", "state.enc"]
         );
+    }
+
+    #[test]
+    fn a_journal_new_of_0_3_without_a_generation_is_judged_by_the_key() {
+        let folder = Folder::new();
+        let (old, new) = (generate_key().unwrap(), generate_key().unwrap());
+        let data = DataFolder::create(&folder.0, &new, &state()).unwrap();
+        data.append(&record(OCT)).unwrap();
+        // 0.3 committed `state.enc` with the new key, and its journal.new has no generation.
+        let new_cipher = Cipher::new(&new);
+        data.stage_journal(|staged| data.write_rekeyed_journal(staged, &new_cipher))
+            .unwrap();
+        std::fs::remove_file(format!("{}/journal.new/generation", folder.0)).unwrap();
+        // The old journal, under the old key, is what it replaces.
+        std::fs::write(
+            format!("{}/journal/2025-10.log", folder.0),
+            format!("{}\n", Cipher::new(&old).seal(b"{}", "journal").unwrap()),
+        )
+        .unwrap();
+
+        let (mut unlocked, _) = DataFolder::unlock(&folder.0, &new).unwrap();
+        unlocked.finish_staged_journal().unwrap();
+        assert_eq!(journal_ats(&unlocked), (vec![OCT], 0));
+    }
+
+    #[test]
+    fn an_import_replaces_the_journal_under_the_same_key() {
+        let folder = Folder::new();
+        let key = generate_key().unwrap();
+        let mut data = DataFolder::create(&folder.0, &key, &StateModel::default()).unwrap();
+        data.append(&record(OCT)).unwrap();
+        let archive = data.archive().unwrap();
+
+        let imported = [record(NOV), record(NOV_LATER)];
+        assert_eq!(data.import(&state(), &imported).unwrap(), None);
+        let (unlocked, loaded) = DataFolder::unlock(&folder.0, &key).unwrap();
+        assert_eq!(loaded.cas, state().cas);
+        // The journal of the export alone: the one in place is in the archive, not carried along.
+        assert_eq!(journal_ats(&unlocked), (vec![NOV_LATER, NOV], 0));
+        assert_eq!(data.journal_records().unwrap().0, imported);
+        assert!(data
+            .open_archive(&archive, &key)
+            .unwrap()
+            .state
+            .cas
+            .is_empty());
+
+        // Stopped before `state.enc`: under the same key, journal.new is dropped all the same.
+        let (_, generation) = data
+            .stage_journal(|staged| write_journal_records(staged, &data.cipher, &[record(OCT)]))
+            .unwrap();
+        assert!(!generation.is_empty());
+        let (mut unlocked, _) = DataFolder::unlock(&folder.0, &key).unwrap();
+        unlocked.finish_staged_journal().unwrap();
+        assert_eq!(journal_ats(&unlocked), (vec![NOV_LATER, NOV], 0));
+        assert!(!Path::new(&format!("{}/journal.new", folder.0)).exists());
+    }
+
+    #[test]
+    fn a_rollback_to_an_archive_of_the_key_in_force_takes_its_journal_alone() {
+        let folder = Folder::new();
+        let key = generate_key().unwrap();
+        let mut data = DataFolder::create(&folder.0, &key, &state()).unwrap();
+        data.append(&record(OCT)).unwrap();
+        let archive = data.archive().unwrap();
+        data.append(&record(NOV)).unwrap();
+
+        let rolled = data.roll_back(&key, Some(&archive)).unwrap();
+        assert_eq!(rolled.restored, archive);
+        let (unlocked, _) = DataFolder::unlock(&folder.0, &key).unwrap();
+        assert_eq!(journal_ats(&unlocked), (vec![OCT], 0));
     }
 
     #[test]

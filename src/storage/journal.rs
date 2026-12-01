@@ -55,6 +55,12 @@ pub enum JournalEvent {
     /// 0.3 only, which deleted archives over the API: the archive `archive` was deleted. Read,
     /// never written any more.
     ArchiveDeleted,
+    /// Everything was exported into a zip under a password: `cas`, `certificates`. The password is
+    /// never journaled.
+    Exported,
+    /// An export took the place of the CAs: `cas`, `certificates`; what was in place is in
+    /// `archive`. The records of the export came with it.
+    Imported,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,7 +76,10 @@ pub struct JournalRecord {
     pub serial: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
-    /// How many certificate records came with an imported CA.
+    /// How many CAs an export held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cas: Option<usize>,
+    /// How many certificate records came with an imported CA, or an export held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificates: Option<usize>,
     /// The archive the event made or deleted.
@@ -91,6 +100,7 @@ impl JournalRecord {
             cn: None,
             serial: None,
             by: None,
+            cas: None,
             certificates: None,
             archive: None,
             restored: None,

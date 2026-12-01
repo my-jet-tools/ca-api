@@ -72,5 +72,14 @@ pub fn build_controllers(app: &Arc<AppContext>) -> ControllersMiddleware {
         crate::http::controllers::security::RollbackAction::new(app.clone()),
     ));
 
+    // Backup
+    result.register_post_action(Arc::new(
+        crate::http::controllers::backup::ExportAction::new(app.clone()),
+    ));
+
+    result.register_post_action(Arc::new(
+        crate::http::controllers::backup::ImportAction::new(app.clone()),
+    ));
+
     result
 }

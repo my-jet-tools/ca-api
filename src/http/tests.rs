@@ -690,6 +690,225 @@ async fn the_encryption_key_is_changed_for_another_and_rolled_back() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn everything_is_exported_and_imported_into_another_instance() {
+    let a = start().await;
+    write_legacy_ca(&a.legacy.0, "xfin-ca");
+    let b = start().await;
+    let key_pair = || {
+        let text = encode_key(&generate_key().unwrap());
+        let key = HttpBodyEncryptionKey::from_base64(&text).unwrap();
+        (text, key)
+    };
+    let (a_encryption_text, a_encryption) = key_pair();
+    let (a_network_text, a_network) = key_pair();
+    let (b_encryption_text, b_encryption) = key_pair();
+    let (b_network_text, b_network) = key_pair();
+
+    // A: the CA of the plaintext folder (alice 1, bob 5 revoked), and carol issued here (6).
+    let at = a.tcp.as_str();
+    assert_eq!(
+        post_plain(
+            &a.socket,
+            "/api/initialize",
+            json!({ "key": a_encryption_text })
+        )
+        .await
+        .status,
+        200
+    );
+    let set = json!({ "networkKey": a_network_text });
+    assert_eq!(
+        post_encrypted(at, "/api/set-network-key", &a_encryption, set)
+            .await
+            .status,
+        200
+    );
+    let issue = |email: &str| json!({ "caName": "xfin-ca", "email": email });
+    let issued = post_encrypted(
+        at,
+        "/api/certificates/v1/generate",
+        &a_network,
+        issue("carol@example.com"),
+    )
+    .await;
+    assert_eq!(issued.json(&a_network)["id"], json!(6));
+
+    // The export: under the network key, with a password of 16 characters at least.
+    let password = "a long export password";
+    let export = json!({ "password": password });
+    assert_eq!(
+        post_plain(at, "/api/export", export.clone()).await.status,
+        415
+    );
+    assert_eq!(
+        post_encrypted(at, "/api/export", &a_encryption, export.clone())
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        post_encrypted(
+            at,
+            "/api/export",
+            &a_network,
+            json!({ "password": "too short" })
+        )
+        .await
+        .status,
+        403
+    );
+    let exported = post_encrypted(at, "/api/export", &a_network, export).await;
+    assert_eq!(exported.status, 200);
+    assert_eq!(exported.content_type.as_deref(), Some("application/zip"));
+    assert!(exported.disposition.is_none());
+    let zip = exported.open(&a_network);
+    let text = String::from_utf8_lossy(&zip);
+    for secret in ["PRIVATE KEY", "CERTIFICATE", "xfin-ca", "carol"] {
+        assert!(!text.contains(secret), "the zip shows {secret}");
+    }
+    // It opens with the password alone, as 7-Zip opens it.
+    let (manifest, content) = crate::storage::export::unpack(&zip, password).unwrap();
+    assert_eq!((manifest.cas, manifest.certificates), (1, 3));
+    assert!(content
+        .records
+        .iter()
+        .any(|r| r.cn.as_deref() == Some("carol@example.com")));
+    let journal = post_encrypted(at, "/api/journal", &a_network, json!({ "limit": 1 }))
+        .await
+        .json(&a_network);
+    assert_eq!(journal["records"][0]["event"], json!("exported"));
+    assert_eq!(journal["records"][0]["certificates"], json!(3));
+
+    // B: an instance of its own — its own encryption key, its own network key.
+    let bt = b.tcp.as_str();
+    assert_eq!(
+        post_plain(
+            &b.socket,
+            "/api/initialize",
+            json!({ "key": b_encryption_text })
+        )
+        .await
+        .status,
+        200
+    );
+    let set = json!({ "networkKey": b_network_text });
+    assert_eq!(
+        post_encrypted(bt, "/api/set-network-key", &b_encryption, set)
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        get(bt, "/api/ca/v1/list", "").await.json(&b_network),
+        json!([])
+    );
+
+    let import = |password: &str| {
+        FormDataBody::new("ca-api-export")
+            .append_form_data_field("password", password)
+            .append_form_data_file("file", "export.zip", "application/zip", &zip)
+    };
+    let send = |key: &HttpBodyEncryptionKey, form: FormDataBody| {
+        let request = url(bt, "/api/import")
+            .encrypted(key)
+            .post(HttpRequestBody::from(form));
+        async move { read(request.await).await }
+    };
+    assert_eq!(send(&b_encryption, import(password)).await.status, 403);
+    assert_eq!(
+        send(&b_network, import("not the password at all"))
+            .await
+            .status,
+        403
+    );
+    let imported = send(&b_network, import(password)).await;
+    assert_eq!(imported.status, 200);
+    let imported = imported.json(&b_network);
+    assert_eq!(imported["imported"], json!(true));
+    assert_eq!(
+        (imported["cas"].clone(), imported["certificates"].clone()),
+        (json!(1), json!(3))
+    );
+    let archive = imported["archive"].as_str().unwrap().to_string();
+    assert!(
+        archive.len() == 14 && archive.bytes().all(|b| b.is_ascii_digit()),
+        "{archive}"
+    );
+
+    // B serves what A had, under its own keys: the CA, the certificates and the serials.
+    assert_eq!(
+        get(bt, "/api/ca/v1/list", "").await.json(&b_network),
+        json!(["xfin-ca"])
+    );
+    assert_eq!(cert_state(bt, &b_network, 5).await, Some(true));
+    assert_eq!(cert_state(bt, &b_network, 6).await, Some(false));
+    let p12 = post_encrypted(
+        bt,
+        "/api/certificates/v1/downloadCert",
+        &b_network,
+        json!({ "caName": "xfin-ca", "id": 6, "password": "pw" }),
+    )
+    .await;
+    assert!(openssl::pkcs12::Pkcs12::from_der(&p12.open(&b_network))
+        .unwrap()
+        .parse2("pw")
+        .is_ok());
+    let issued = post_encrypted(
+        bt,
+        "/api/certificates/v1/generate",
+        &b_network,
+        issue("dave@example.com"),
+    )
+    .await;
+    assert_eq!(issued.json(&b_network)["id"], json!(7));
+    let revoked = get(bt, "/api/revoked/v1/list", "xfin-ca").await;
+    assert_eq!(
+        String::from_utf8(revoked.open(&b_network)).unwrap(),
+        "- 5\n"
+    );
+    assert!(a_network.decrypt(&revoked.body).is_err());
+    // The journal of A came along, then the import.
+    let journal = post_encrypted(bt, "/api/journal", &b_network, json!({}))
+        .await
+        .json(&b_network);
+    assert_eq!(journal["unreadable"], json!(0));
+    let events: Vec<&str> = journal["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(&events[..3], ["cert_issued", "pfx_downloaded", "imported"]);
+    for event in ["initialized", "ca_imported", "network_key_set"] {
+        assert!(events.contains(&event), "{event}: {events:?}");
+    }
+
+    // What B had is archived under its encryption key: a rollback with it brings it back.
+    let rolled_back = post_encrypted(
+        bt,
+        "/api/rollback",
+        &b_encryption,
+        json!({ "key": b_encryption_text, "archive": archive }),
+    )
+    .await
+    .json(&b_encryption);
+    assert_eq!(rolled_back["restored"], json!(archive));
+    assert_eq!(
+        get(bt, "/api/ca/v1/list", "").await.json(&b_network),
+        json!([])
+    );
+
+    // On B's disk: nothing readable.
+    for entry in walk(&b.data.0) {
+        let content = std::fs::read(&entry).unwrap();
+        let text = String::from_utf8_lossy(&content);
+        for secret in ["xfin-ca", "carol", "dave", "PRIVATE KEY", "CERTIFICATE"] {
+            assert!(!text.contains(secret), "{entry} holds {secret}");
+        }
+    }
+}
+
 /// The CNs of every certificate of xfin-ca, as the list tells.
 async fn emails(base: &str, key: &HttpBodyEncryptionKey) -> Vec<String> {
     get(base, "/api/certificates/v1/list", "xfin-ca")
